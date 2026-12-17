@@ -24,6 +24,9 @@ const {
   validateCompletionVerdict,
   extractPolicyVerdict,
   stateSnapshotForVerifier,
+  TRANSCRIPT_CHUNK_BYTES,
+  transcriptRecordsFromEnd,
+  activeRecords,
 } = __test;
 
 const runtimePath = fileURLToPath(new URL('../scripts/doctrine-runtime.mjs', import.meta.url));
@@ -41,6 +44,26 @@ function runRuntime(mode, input, stateDir) {
 function tempStateDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'engineering-doctrine-test-'));
 }
+
+function writeTranscript(t, content) {
+  const dir = tempStateDir();
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  const file = path.join(dir, 'transcript.jsonl');
+  fs.writeFileSync(file, content);
+  return file;
+}
+
+const jsonl = records => records.map(record => `${JSON.stringify(record)}\n`).join('');
+const ownerPrompt = text => ({ type: 'user', message: { role: 'user', content: text } });
+const toolResult = text => ({
+  type: 'user',
+  message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't', content: text }] },
+});
+const deliveredSkill = name => ({
+  type: 'api-request-blob',
+  message: { role: 'user', content: [{ type: 'text', text: `Base directory for this skill: /plugin/skills/${name}\n` }] },
+});
+const contextReset = { type: 'attachment', attachment: { type: 'hook_success', hookEvent: 'SessionStart' } };
 
 test('compound read-only shell stays read-only but is not automatic verification evidence', () => {
   for (const command of [
@@ -286,6 +309,113 @@ test('git -C read-only command passes PreToolUse without false mutation advisory
   assert.equal(result.stdout, '');
 });
 
+test('reading a transcript from its end yields every complete record, newest first', t => {
+  const chunk = TRANSCRIPT_CHUNK_BYTES;
+  const records = [0, 1, chunk - 1, chunk, chunk + 1, 7, 3 * chunk].map((bytes, index) => ({
+    index,
+    text: '가'.repeat(Math.floor(bytes / 3)) + 'x'.repeat(bytes % 3),
+  }));
+  const complete = `${jsonl(records.slice(0, 3))}\nnot json\n${jsonl(records.slice(3))}`;
+  for (const partial of ['', '{', '{"', '{"i']) {
+    const file = writeTranscript(t, complete + partial);
+    assert.deepEqual([...transcriptRecordsFromEnd(file)], [...records].reverse(), `partial line: ${partial}`);
+  }
+
+  assert.deepEqual([...transcriptRecordsFromEnd(writeTranscript(t, '{"a":1}\n{"a":2}'))], [{ a: 2 }, { a: 1 }]);
+  assert.deepEqual([...transcriptRecordsFromEnd(writeTranscript(t, ''))], []);
+  assert.deepEqual([...transcriptRecordsFromEnd(path.join(repoRoot, 'missing.jsonl'))], []);
+  assert.deepEqual([...transcriptRecordsFromEnd('')], []);
+});
+
+test('finding the active window does not read the history before it', t => {
+  const history = jsonl(Array.from({ length: 4 }, () => toolResult('x'.repeat(TRANSCRIPT_CHUNK_BYTES))));
+  const active = [ownerPrompt('latest request'), toolResult('ok'), deliveredSkill('implementation')];
+  const file = writeTranscript(t, history + jsonl(active));
+
+  const { mock } = t.mock.method(fs, 'readSync');
+  assert.deepEqual(activeRecords(file).reverse(), active);
+  const bytesRead = mock.calls.reduce((sum, call) => sum + call.result, 0);
+  assert.ok(bytesRead <= jsonl(active).length + TRANSCRIPT_CHUNK_BYTES, `read ${bytesRead} of ${fs.statSync(file).size} bytes`);
+});
+
+test('PreToolUse treats a skill as loaded only while its content is in the active window', t => {
+  const loaded = [ownerPrompt('first'), deliveredSkill('change-governance'), deliveredSkill('implementation')];
+  for (const [name, records, advised] of [
+    ['delivered after the last prompt', loaded, false],
+    ['followed by a new prompt', [...loaded, ownerPrompt('second')], true],
+    ['followed by a context reset', [...loaded, contextReset], true],
+  ]) {
+    const result = runRuntime('pre-tool', {
+      session_id: 's-window',
+      prompt_id: 'p-window',
+      cwd: repoRoot,
+      tool_name: 'Edit',
+      tool_use_id: 'edit-window',
+      tool_input: { file_path: 'src/example.js', old_string: 'a', new_string: 'b' },
+      transcript_path: writeTranscript(t, jsonl(records)),
+    }, tempStateDir());
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(/Relevant doctrine skills/.test(result.stdout), advised, name);
+  }
+});
+
+test('policy verifier snapshot recovers the last owner prompt from the parent transcript', t => {
+  const result = runRuntime('subagent-context', {
+    session_id: 's-owner',
+    prompt_id: 'p-owner',
+    cwd: repoRoot,
+    agent_type: 'engineering-doctrine:doctrine-policy-verifier',
+    agent_id: 'agent-owner',
+    transcript_path: writeTranscript(t, jsonl([
+      ownerPrompt('first'), ownerPrompt('latest request'), toolResult('ok'), contextReset,
+    ])),
+  }, tempStateDir());
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(JSON.parse(result.stdout).hookSpecificOutput.additionalContext, /"ownerPrompt": "latest request"/);
+});
+
+test('policy verdict is recorded only when the verifier transcript shows its request and an inspection', t => {
+  const inspection = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 'r', name: 'Read', input: {} }] } };
+  const verdict = {
+    phase: 'PRE_CHANGE',
+    status: 'PASS',
+    mode: 'NORMAL_DEVELOPMENT',
+    migration: false,
+    confidence: 'high',
+    scope_roots: ['src'],
+    architecture_reasons: [],
+    concerns: [],
+    applicable_skills: [],
+    recommended_verification_kinds: ['test'],
+    summary: 'ok',
+  };
+  for (const [name, records, recorded] of [
+    ['requested and inspected', [ownerPrompt('PRE_CHANGE'), inspection], true],
+    ['the first request decides the phase', [ownerPrompt('PRE_CHANGE'), inspection, ownerPrompt('COMPLETION')], true],
+    ['not inspected', [ownerPrompt('PRE_CHANGE')], false],
+    ['not requested', [ownerPrompt('review this'), inspection], false],
+  ]) {
+    const stateDir = tempStateDir();
+    const base = {
+      session_id: 's-verdict',
+      prompt_id: 'p-verdict',
+      cwd: repoRoot,
+      agent_type: 'engineering-doctrine:doctrine-policy-verifier',
+      agent_id: 'agent-verdict',
+    };
+    let result = runRuntime('subagent-context', base, stateDir);
+    assert.equal(result.status, 0, result.stderr);
+    result = runRuntime('subagent-stop', {
+      ...base,
+      agent_transcript_path: writeTranscript(t, jsonl(records)),
+      last_assistant_message: `ENGINEERING_DOCTRINE_POLICY_V1\n${JSON.stringify(verdict)}`,
+    }, stateDir);
+    assert.equal(result.status, 0, result.stderr);
+    const state = JSON.parse(fs.readFileSync(path.join(stateDir, 's-verdict', 'p-verdict.json'), 'utf8'));
+    assert.equal(state.preflight?.phase === 'PRE_CHANGE', recorded, `${name}: ${result.stderr}`);
+  }
+});
+
 test('Stop and TaskCompleted never block after mutation', () => {
   const stateDir = tempStateDir();
   const base = { session_id: 's3', prompt_id: 'p3', cwd: repoRoot };
@@ -342,7 +472,7 @@ test('generated policy surface has no runtime permission gate', () => {
   const plugin = JSON.parse(fs.readFileSync(new URL('../plugin/.claude-plugin/plugin.json', import.meta.url), 'utf8'));
   const verifier = fs.readFileSync(new URL('../plugin/agents/doctrine-policy-verifier.md', import.meta.url), 'utf8');
 
-  assert.equal(plugin.version, '1.1.0');
+  assert.equal(plugin.version, '1.1.1');
   assert.equal(policy.enforcement, undefined);
   assert.ok(manifest.attention.routing);
   assert.equal(manifest.attention.blocking, undefined);

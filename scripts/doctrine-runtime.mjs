@@ -25,6 +25,7 @@ const DELIVERY_PREAMBLE = 'Base directory for this skill';
 const LOCK_WAIT_MS = 3500;
 const LOCK_STALE_MS = 15000;
 const MAX_ADVISORIES = 100;
+const TRANSCRIPT_CHUNK_BYTES = 256 * 1024;
 const sleepCell = new Int32Array(new SharedArrayBuffer(4));
 
 const DOC_BASENAMES = new Set([
@@ -273,26 +274,38 @@ function stateSkills(state, input) {
   return new Set(actor.skills || []);
 }
 
-function transcriptRecords(transcriptPath) {
-  if (!transcriptPath) return null;
-  let raw;
+// Session transcripts reach gigabytes; reading one whole outlasts the hook timeout.
+function* transcriptRecordsFromEnd(transcriptPath) {
+  let fd;
   try {
-    raw = fs.readFileSync(transcriptPath, 'utf8');
-  } catch {
-    return null;
-  }
-
-  const records = [];
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      records.push(JSON.parse(trimmed));
-    } catch {
-      // A trailing incomplete JSONL line is not evidence.
+    fd = fs.openSync(transcriptPath, 'r');
+    let end = fs.fstatSync(fd).size;
+    let size = TRANSCRIPT_CHUNK_BYTES;
+    while (end > 0) {
+      const start = Math.max(0, end - size);
+      const buffer = Buffer.allocUnsafe(end - start);
+      const chunk = buffer.subarray(0, fs.readSync(fd, buffer, 0, buffer.length, start));
+      const newline = start > 0 ? chunk.indexOf(0x0a) : -1;
+      if (start > 0 && newline < 0) {
+        size *= 2;
+        continue;
+      }
+      for (const line of chunk.toString('utf8', newline + 1).split('\n').reverse()) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          yield JSON.parse(trimmed);
+        } catch {
+          // A trailing incomplete JSONL line is not evidence.
+        }
+      }
+      end = start + newline;
     }
+  } catch {
+    // An unreadable transcript is not evidence.
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
-  return records;
 }
 
 function isOwnerPrompt(record) {
@@ -309,12 +322,13 @@ function isContextReset(record) {
   return event === 'SessionStart' || event === 'SubagentStart';
 }
 
-function activeWindow(records) {
-  let start = 0;
-  for (let i = 0; i < records.length; i++) {
-    if (isOwnerPrompt(records[i]) || isContextReset(records[i])) start = i;
+function activeRecords(transcriptPath) {
+  const records = [];
+  for (const record of transcriptRecordsFromEnd(transcriptPath)) {
+    records.push(record);
+    if (isOwnerPrompt(record) || isContextReset(record)) break;
   }
-  return records.slice(start);
+  return records;
 }
 
 function collectDeliveredText(node, out) {
@@ -345,9 +359,8 @@ function deliveredSkills(records, summaries) {
 function activeSkills(input, manifest) {
   const state = loadState(input, false);
   const fromState = stateSkills(state, input);
-  const records = transcriptRecords(String(input.transcript_path || ''));
-  if (!records) return fromState;
-  const delivered = deliveredSkills(activeWindow(records), manifest.summaries);
+  const records = activeRecords(String(input.transcript_path || ''));
+  const delivered = deliveredSkills(records, manifest.summaries);
   return new Set([...fromState, ...delivered]);
 }
 
@@ -1086,10 +1099,12 @@ function handleSubagentContext(input) {
   let snapshotText = '';
   mutateState(input, state => {
     if (!state.ownerPrompt) {
-      const parentRecords = transcriptRecords(String(input.transcript_path || ''));
-      const owner = [...(parentRecords || [])].reverse().find(isOwnerPrompt);
-      const content = owner?.message?.content;
-      if (typeof content === 'string') state.ownerPrompt = content;
+      for (const record of transcriptRecordsFromEnd(String(input.transcript_path || ''))) {
+        if (!isOwnerPrompt(record)) continue;
+        const { content } = record.message;
+        if (typeof content === 'string') state.ownerPrompt = content;
+        break;
+      }
     }
     const agentId = String(input.agent_id || '');
     if (!agentId) throw new Error('policy verifier requires agent_id for snapshot binding');
@@ -1349,15 +1364,13 @@ function collectToolNames(node, out) {
 }
 
 function verifierInspectedRepository(input) {
-  const records = transcriptRecords(String(input.agent_transcript_path || ''));
-  if (!records) return false;
   const names = new Set();
-  for (const record of records) collectToolNames(record, names);
+  for (const record of transcriptRecordsFromEnd(String(input.agent_transcript_path || ''))) collectToolNames(record, names);
   return [...names].some(name => INSPECTION_TOOLS.has(name));
 }
 
 function verifierRequestedPhase(input) {
-  const records = transcriptRecords(String(input.agent_transcript_path || '')) || [];
+  const records = [...transcriptRecordsFromEnd(String(input.agent_transcript_path || ''))].reverse();
   for (const record of records) {
     if (!isOwnerPrompt(record)) continue;
     const content = record.message?.content;
@@ -1486,6 +1499,9 @@ export const __test = {
   validateCompletionVerdict,
   extractPolicyVerdict,
   stateSnapshotForVerifier,
+  TRANSCRIPT_CHUNK_BYTES,
+  transcriptRecordsFromEnd,
+  activeRecords,
 };
 
 function main() {
