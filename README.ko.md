@@ -13,6 +13,18 @@ claude plugin install engineering-doctrine@onetwohour
 
 설치 후 Claude Code 세션을 새로 시작하면 됩니다.
 
+### 메인 에이전트
+
+이 플러그인은 자체 `agent` 설정을 통해 `doctrine-engineer`를 메인 에이전트로 지정합니다. 플러그인의 `agent` 설정은 Claude Code에서 지원이 중단될 예정이므로, 사용자 설정 파일인 `~/.claude/settings.json`에도 에이전트를 추가해 두세요.
+
+```json
+{
+  "agent": "engineering-doctrine:doctrine-engineer"
+}
+```
+
+한 세션에서만 사용하려면 `claude --agent engineering-doctrine:doctrine-engineer`로 시작하면 됩니다. 에이전트를 지정하지 않으면 Claude Code의 기본 시스템 프롬프트가 사용되며, 플러그인의 스킬과 훅은 그대로 동작합니다.
+
 ## 사용법
 
 별도 명령어 없이 평소처럼 작업을 요청하면 됩니다.

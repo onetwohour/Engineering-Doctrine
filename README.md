@@ -13,6 +13,18 @@ claude plugin install engineering-doctrine@onetwohour
 
 Start a new Claude Code session after installation.
 
+### Main agent
+
+The plugin makes `doctrine-engineer` the main agent through its own `agent` setting. Claude Code has deprecated that setting for plugins and will stop applying it in a future release, so add the agent to your own `~/.claude/settings.json`:
+
+```json
+{
+  "agent": "engineering-doctrine:doctrine-engineer"
+}
+```
+
+To use it in a single session, run `claude --agent engineering-doctrine:doctrine-engineer`. Without this agent, Claude Code uses its default system prompt; the plugin's skills and hooks still work.
+
 ## Usage
 
 No special command is required. Describe the task as usual:

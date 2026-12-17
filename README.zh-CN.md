@@ -13,6 +13,18 @@ claude plugin install engineering-doctrine@onetwohour
 
 安装后，重新启动 Claude Code 会话即可。
 
+### 主 Agent
+
+插件通过自带的 `agent` 设置将 `doctrine-engineer` 指定为主 Agent。Claude Code 已弃用插件的 `agent` 设置，并将在未来版本中停止应用该设置，因此请在自己的 `~/.claude/settings.json` 中添加该 Agent：
+
+```json
+{
+  "agent": "engineering-doctrine:doctrine-engineer"
+}
+```
+
+如果只想在单个会话中使用，请运行 `claude --agent engineering-doctrine:doctrine-engineer`。不指定该 Agent 时，Claude Code 使用默认的系统提示词，插件的 skill 和 hook 仍可正常工作。
+
 ## 使用
 
 无需额外命令，像平常一样提出任务：

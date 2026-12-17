@@ -52,3 +52,12 @@ test('governing rules remain injected at session and subagent entry', () => {
   assert.ok(manifest.governing.sessionRuntimeJsonChars < manifest.governing.maxHookJsonChars);
   assert.ok(manifest.governing.subagentRuntimeJsonChars < manifest.governing.maxHookJsonChars);
 });
+
+test('every README names the main agent that the plugin provides', () => {
+  const read = file => fs.readFileSync(path.join(root, file), 'utf8');
+  const plugin = JSON.parse(read('plugin/.claude-plugin/plugin.json')).name;
+  const agent = `${plugin}:${read('plugin/agents/doctrine-engineer.md').match(/^name: (.+)$/m)[1]}`;
+  for (const file of ['README.md', 'README.ko.md', 'README.ja.md', 'README.zh-CN.md']) {
+    for (const use of [`"agent": "${agent}"`, `claude --agent ${agent}`]) assert.ok(read(file).includes(use), `${file} must show ${use}`);
+  }
+});

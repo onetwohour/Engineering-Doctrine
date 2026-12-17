@@ -13,6 +13,18 @@ claude plugin install engineering-doctrine@onetwohour
 
 インストール後、新しい Claude Code セッションを開始してください。
 
+### メインエージェント
+
+このプラグインは、付属の `agent` 設定で `doctrine-engineer` をメインエージェントに指定しています。プラグインの `agent` 設定は Claude Code で非推奨となっており、今後のリリースで適用されなくなるため、ユーザー設定ファイル `~/.claude/settings.json` にもエージェントを追加してください。
+
+```json
+{
+  "agent": "engineering-doctrine:doctrine-engineer"
+}
+```
+
+1 つのセッションだけで使う場合は、`claude --agent engineering-doctrine:doctrine-engineer` で起動します。エージェントを指定しない場合は Claude Code のデフォルトのシステムプロンプトが使われますが、プラグインのスキルとフックは引き続き動作します。
+
 ## 使い方
 
 特別なコマンドは必要ありません。普段どおりに作業を依頼できます。
