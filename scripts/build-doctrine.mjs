@@ -249,10 +249,16 @@ function runtimeHook(mode) {
 
 function buildHookConfig() {
   return {
-    description: 'Loads the governing kernel, routes applicable doctrine, records mutation and verification evidence, reports scope or policy observations, and supports optional independent semantic review.',
+    description: 'Loads the governing kernel, routes applicable doctrine, restores rule files after compaction, records mutation and verification evidence, reports scope or policy observations, and supports optional independent semantic review.',
     hooks: {
-      SessionStart: [{ matcher: 'startup|resume|clear|compact|fork', hooks: [runtimeHook('session-context')] }],
-      SubagentStart: [{ matcher: '.*', hooks: [runtimeHook('subagent-context')] }],
+      SessionStart: [
+        { matcher: 'startup|resume|clear|compact|fork', hooks: [runtimeHook('session-context')] },
+        { matcher: 'compact', hooks: [runtimeHook('restore-rules')] },
+      ],
+      SubagentStart: [
+        { matcher: '.*', hooks: [runtimeHook('subagent-context')] },
+        { matcher: '^(engineering-doctrine:)?doctrine-policy-verifier$', hooks: [runtimeHook('verifier-context')] },
+      ],
       UserPromptSubmit: [{ hooks: [runtimeHook('prompt')] }],
       UserPromptExpansion: [{ hooks: [runtimeHook('skill-expansion')] }],
       PreToolUse: [{ matcher: 'Edit|Write|NotebookEdit|Bash|PowerShell|Agent', hooks: [runtimeHook('pre-tool')] }],
@@ -447,7 +453,7 @@ function compileDoctrine(src, runtimeSource) {
         { event: 'PostToolBatch', purpose: 'doctrine state after an acting batch, when it changed' },
         { event: 'PostToolUseFailure', purpose: 'failure-evidence applicability reassessment' },
       ],
-      compactionRecovery: { event: 'SessionStart', reloadSkills: true },
+      compactionRecovery: { event: 'SessionStart', reloadSkills: true, restoresRuleFiles: true },
     },
     hookTransport: {
       form: 'exec',

@@ -2217,7 +2217,8 @@
     ],
     "compactionRecovery": {
       "event": "SessionStart",
-      "reloadSkills": true
+      "reloadSkills": true,
+      "restoresRuleFiles": true
     }
   },
   "hookTransport": {

@@ -1,5 +1,5 @@
 {
-  "description": "Loads the governing kernel, routes applicable doctrine, records mutation and verification evidence, reports scope or policy observations, and supports optional independent semantic review.",
+  "description": "Loads the governing kernel, routes applicable doctrine, restores rule files after compaction, records mutation and verification evidence, reports scope or policy observations, and supports optional independent semantic review.",
   "hooks": {
     "SessionStart": [
       {
@@ -11,6 +11,20 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/runtime/doctrine-runtime.mjs",
               "session-context"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/runtime/doctrine-runtime.mjs",
+              "restore-rules"
             ],
             "timeout": 5
           }
@@ -27,6 +41,20 @@
             "args": [
               "${CLAUDE_PLUGIN_ROOT}/runtime/doctrine-runtime.mjs",
               "subagent-context"
+            ],
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "^(engineering-doctrine:)?doctrine-policy-verifier$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/runtime/doctrine-runtime.mjs",
+              "verifier-context"
             ],
             "timeout": 5
           }

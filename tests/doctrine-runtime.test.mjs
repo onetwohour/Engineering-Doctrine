@@ -31,6 +31,7 @@ const {
 
 const runtimePath = fileURLToPath(new URL('../scripts/doctrine-runtime.mjs', import.meta.url));
 const repoRoot = path.dirname(path.dirname(runtimePath));
+const pluginRoot = path.join(repoRoot, 'plugin');
 
 function runRuntime(mode, input, stateDir) {
   return spawnSync(process.execPath, [runtimePath, mode], {
@@ -43,6 +44,22 @@ function runRuntime(mode, input, stateDir) {
 
 function tempStateDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'engineering-doctrine-test-'));
+}
+
+function runRegisteredHooks(event, matched, input, stateDir) {
+  const { hooks } = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'hooks', 'hooks.json'), 'utf8'));
+  return (hooks[event] ?? [])
+    .filter(({ matcher = '' }) => new RegExp(matcher).test(matched))
+    .flatMap(entry => entry.hooks)
+    .map(({ command, args }) => {
+      const result = spawnSync(command, args.map(arg => arg.replace('${CLAUDE_PLUGIN_ROOT}', pluginRoot)), {
+        env: { ...process.env, ENGINEERING_DOCTRINE_STATE_DIR: stateDir },
+        input: `${JSON.stringify(input)}\n`,
+        encoding: 'utf8',
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    });
 }
 
 function writeTranscript(t, content) {
@@ -360,7 +377,7 @@ test('PreToolUse treats a skill as loaded only while its content is in the activ
 });
 
 test('policy verifier snapshot recovers the last owner prompt from the parent transcript', t => {
-  const result = runRuntime('subagent-context', {
+  const result = runRuntime('verifier-context', {
     session_id: 's-owner',
     prompt_id: 'p-owner',
     cwd: repoRoot,
@@ -403,7 +420,7 @@ test('policy verdict is recorded only when the verifier transcript shows its req
       agent_type: 'engineering-doctrine:doctrine-policy-verifier',
       agent_id: 'agent-verdict',
     };
-    let result = runRuntime('subagent-context', base, stateDir);
+    let result = runRuntime('verifier-context', base, stateDir);
     assert.equal(result.status, 0, result.stderr);
     result = runRuntime('subagent-stop', {
       ...base,
@@ -436,6 +453,88 @@ test('Stop and TaskCompleted never block after mutation', () => {
     assert.equal(result.stdout, '', mode);
     assert.doesNotMatch(result.stderr, /block|gate/i, mode);
   }
+});
+
+test('the verifier gets the kernel and its execution record as separate strings within the hook output limit', t => {
+  const stateDir = tempStateDir();
+  t.after(() => fs.rmSync(stateDir, { recursive: true }));
+  const input = { session_id: 's-limit', prompt_id: 'p-limit', cwd: repoRoot, transcript_path: '' };
+  const contexts = agentType => runRegisteredHooks('SubagentStart', agentType, { ...input, agent_id: 'a', agent_type: agentType }, stateDir)
+    .map(stdout => JSON.parse(stdout).hookSpecificOutput.additionalContext);
+  const kernel = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'runtime', 'subagent-start.json'), 'utf8')).hookSpecificOutput.additionalContext;
+  runRuntime('prompt', { ...input, prompt: 'Fix the retry bug.' }, stateDir);
+
+  const delivered = contexts('engineering-doctrine:doctrine-policy-verifier');
+  for (const { length } of delivered) assert.ok(length <= 10_000, `${length} characters`);
+  assert.ok(delivered.includes(kernel));
+  assert.ok(delivered.some(context => context.includes('"ownerPrompt": "Fix the retry bug."')));
+  assert.deepEqual(contexts('general-purpose'), [kernel]);
+});
+
+const ruleFile = (skill, id) => path.join(pluginRoot, 'skills', skill, 'rules', `${id}.md`);
+const ruleBody = (skill, id) => fs.readFileSync(ruleFile(skill, id), 'utf8').trim();
+const toolUse = (name, input) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id: 't', name, input }] } });
+const boundary = { type: 'system', subtype: 'compact_boundary' };
+const sessionContext = content => ({ type: 'attachment', attachment: { type: 'hook_additional_context', hookEvent: 'SessionStart', content } });
+
+function contextsAfter(t, source, records, agentRecords) {
+  const stateDir = tempStateDir();
+  const transcript = writeTranscript(t, jsonl(records));
+  const agent = path.join(path.dirname(transcript), path.basename(transcript, '.jsonl'), 'subagents', 'agent-a1.jsonl');
+  if (agentRecords) {
+    fs.mkdirSync(path.dirname(agent), { recursive: true });
+    fs.writeFileSync(agent, jsonl(agentRecords));
+  }
+  t.after(() => fs.rmSync(stateDir, { recursive: true }));
+  const kernel = JSON.parse(fs.readFileSync(path.join(pluginRoot, 'runtime', 'session-start.json'), 'utf8')).hookSpecificOutput.additionalContext;
+  return runRegisteredHooks('SessionStart', source, { session_id: 's-compact', cwd: repoRoot, source, transcript_path: transcript, ...(agentRecords && { agent_id: 'a1' }) }, stateDir)
+    .filter(Boolean)
+    .map(stdout => JSON.parse(stdout).hookSpecificOutput.additionalContext)
+    .filter(context => context !== kernel);
+}
+
+test('compaction restores the rule files that were in context', t => {
+  const records = [
+    toolUse('Read', { file_path: ruleFile('version-control', 'version-control.authority') }),
+    boundary,
+    toolUse('Read', { file_path: ruleFile('implementation', 'scope.root-cause').replaceAll('/', '\\') }),
+    toolUse('Bash', { command: 'cd "/c/plugin/skills" && cat planning/rules/{workflow.plan,requirements.core}.md' }),
+    toolResult('see skills/implementation/rules/comments.core.md'),
+    toolUse('Agent', { prompt: 'Read skills/implementation/rules/comments.core.md first' }),
+  ];
+  const [restored, ...others] = contextsAfter(t, 'compact', records);
+  assert.equal(others.length, 0);
+  assert.ok(restored.includes(ruleBody('implementation', 'scope.root-cause')));
+  assert.ok(restored.includes(ruleBody('planning', 'workflow.plan')));
+  assert.ok(restored.includes(ruleBody('planning', 'requirements.core')));
+  assert.ok(!restored.includes('version-control.authority.md'), 'dropped by an earlier compaction');
+  assert.ok(!restored.includes('comments.core.md'), 'mentioned, never read');
+
+  const [again] = contextsAfter(t, 'compact', [boundary, sessionContext(['unrelated', restored])]);
+  assert.equal(again, restored, 'a second compaction keeps what the first one restored');
+  assert.deepEqual(contextsAfter(t, 'compact', [ownerPrompt('hello')]), []);
+  assert.deepEqual(contextsAfter(t, 'resume', records), []);
+});
+
+test('a compacted subagent gets back the rule files that it read itself', t => {
+  const read = (skill, id) => [toolUse('Read', { file_path: ruleFile(skill, id) })];
+  const [restored] = contextsAfter(t, 'compact', read('planning', 'workflow.plan'), read('implementation', 'scope.root-cause'));
+  assert.ok(restored.includes(ruleBody('implementation', 'scope.root-cause')));
+  assert.ok(!restored.includes('workflow.plan.md'));
+});
+
+test('rule files over the hook output limit are named instead of restored', t => {
+  const files = fs.readdirSync(path.join(pluginRoot, 'skills')).flatMap(skill => fs.readdirSync(path.join(pluginRoot, 'skills', skill, 'rules')).map(name => [skill, name.slice(0, -3)]));
+  const [restored] = contextsAfter(t, 'compact', files.map(file => toolUse('Read', { file_path: ruleFile(...file) })));
+  assert.ok(restored.length <= 10_000, `${restored.length} characters`);
+  for (const [skill, id] of files) assert.ok(restored.includes(`${skill}/rules/${id}.md`), id);
+  assert.ok(restored.includes(ruleBody(...files.at(-1))), 'the last file read comes first');
+
+  const korean = ['human-facing-output', 'language.korean'];
+  const [besideLongFile] = contextsAfter(t, 'compact', [['implementation', 'scope.root-cause'], korean].map(file => toolUse('Read', { file_path: ruleFile(...file) })));
+  assert.ok(ruleBody(...korean).length > 10_000);
+  assert.ok(besideLongFile.includes(ruleBody('implementation', 'scope.root-cause')));
+  assert.ok(besideLongFile.includes('human-facing-output/rules/language.korean.md'));
 });
 
 test('optional verifier snapshot is compact and bounded', () => {
@@ -472,7 +571,7 @@ test('generated policy surface has no runtime permission gate', () => {
   const plugin = JSON.parse(fs.readFileSync(new URL('../plugin/.claude-plugin/plugin.json', import.meta.url), 'utf8'));
   const verifier = fs.readFileSync(new URL('../plugin/agents/doctrine-policy-verifier.md', import.meta.url), 'utf8');
 
-  assert.equal(plugin.version, '1.1.1');
+  assert.equal(plugin.version, '1.1.2');
   assert.equal(policy.enforcement, undefined);
   assert.ok(manifest.attention.routing);
   assert.equal(manifest.attention.blocking, undefined);
